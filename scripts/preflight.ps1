@@ -48,7 +48,7 @@ if ($Tag) {
 Step '版本与 tag 一致' {
     if (-not $Tag) { return }
     if ($Tag -ne $version) {
-        throw "tag '$Tag' 与 main.go 的版本 '$version' 不一致"
+        throw "tag '$Tag' 与 flags.go 的版本 '$version' 不一致"
     }
 }
 
@@ -124,7 +124,7 @@ Step 'README 版本号与代码一致' {
 
 # 参数表最容易和代码漂移：新增开关忘了写文档，这里直接拦下来。
 Step 'README 覆盖了所有命令行开关' {
-    $source = Get-Content main.go -Raw
+    $source = Get-Content flags.go -Raw
     $names = [System.Collections.Generic.List[string]]::new()
     # 类型必须覆盖全部 flag.X(...)：漏掉 Float64 之类会让新开关静默逃过这道门禁。
     foreach ($m in [regex]::Matches($source, 'flag\.(?:Bool|Int|Int64|Uint|String|Float64|Duration)\("([^"]+)"')) {

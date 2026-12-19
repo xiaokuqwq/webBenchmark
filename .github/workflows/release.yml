@@ -42,13 +42,13 @@ jobs:
 
           version=$(sed -n 's/^const version = "\(.*\)"$/\1/p' flags.go)
           if [ "$version" != "$TAG" ]; then
-            echo "::error::main.go declares version '$version' but the tag is '$TAG'"; exit 1
+            echo "::error::flags.go declares version '$version' but the tag is '$TAG'"; exit 1
           fi
 
           grep -qx "## $TAG" CHANGELOG.md || {
             echo "::error::CHANGELOG.md has no '## $TAG' section"; exit 1; }
 
-          echo "tag $TAG matches main.go and CHANGELOG.md"
+          echo "tag $TAG matches flags.go and CHANGELOG.md"
 
       - uses: actions/setup-go@v5
         with:
