@@ -3,7 +3,7 @@ http benchmark tool to ran out your server bandwidth.
 
 用户在使用本工具前请先查看授权及免责声明，webBenchmark仅仅是一个用于测试网页服务器性能的工具，用作其他用途，后果自负。
 
-Current version: 0.14 — see [CHANGELOG.md](CHANGELOG.md) for what changed.
+Current version: 0.15 — see [CHANGELOG.md](CHANGELOG.md) for what changed.
 
 - random User-Agent on every Request
 - customizable Referer Url,
@@ -95,6 +95,15 @@ Current version: 0.14 — see [CHANGELOG.md](CHANGELOG.md) for what changed.
           measure raw socket throughput: after the TLS handshake the encrypted stream
           is discarded without decrypting. No status codes, no per-request accounting;
           tcp + http1 only (default false)
+    -rq
+          append a random query parameter to the target URL on every request
+    -rate string
+          limit total download bandwidth, e.g. 500K, 10M, 1G; empty or 0 disables
+    -iface string
+          bind outbound connections to a specific network interface, e.g. eth0 or wg0
+    -src-cidr string
+          source IPv6 or IPv4 CIDR subnet to pick a random local IP per connection,
+          e.g. 2001:db8::/64
     -rcvbuf int
           cap the kernel receive buffer per connection in bytes (default 0 = let the
           kernel auto-tune). Only for machines where RAM, not bandwidth, is the
@@ -103,18 +112,22 @@ Current version: 0.14 — see [CHANGELOG.md](CHANGELOG.md) for what changed.
 
 # Download
 
-    https://github.com/maintell/webBenchmark/releases/latest
+    https://github.com/xiaokuqwq/webBenchmark/releases/latest
 
 Asset names:
 
     webBenchmark_linux_x64      linux / amd64
     webBenchmark_linux_arm      linux / arm
+    webBenchmark_linux_arm64    linux / arm64
+    webBenchmark_darwin_x64     macOS / amd64
+    webBenchmark_darwin_arm64   macOS / arm64 (Apple Silicon)
+    webBenchmark_windows_arm64.exe  windows / arm64
     webBenchmark_x64.exe        windows / amd64
     webBenchmark_bsd_x64.exe    freebsd / amd64
 
 # Usage on Linux
 
-    wget https://github.com/maintell/webBenchmark/releases/latest/download/webBenchmark_linux_x64
+    wget https://github.com/xiaokuqwq/webBenchmark/releases/latest/download/webBenchmark_linux_x64
     chmod +x webBenchmark_linux_x64
     ./webBenchmark_linux_x64 -c 32 -s https://target.url
 

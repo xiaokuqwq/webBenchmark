@@ -2,6 +2,8 @@
 bin
 
 # build outputs (build.bat / go build)
+/webBenchmark
+/dist/
 webBenchmark.exe
 webBenchmark_linux_x64
 webBenchmark_linux_arm
@@ -13,3 +15,7 @@ webBenchmark_bsd_x64.exe
 # distributed mode state (CA keys, node registry, task history, audit log)
 webBenchmark-master/
 webBenchmark-agent/
+webBenchmark_linux_arm64
+webBenchmark_darwin_x64
+webBenchmark_darwin_arm64
+webBenchmark_windows_arm64.exe

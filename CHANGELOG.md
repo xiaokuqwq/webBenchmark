@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.15
+
+### 新增
+- `-rq`：每次请求在 URL 后追加随机查询参数（#12）。
+- `-rate`：限制总下载带宽，支持 `500K`、`10M`、`1G` 等写法（#8、#13）。
+- `-iface`：把出站连接绑定到指定网卡（#18、#20）。
+- `-src-cidr`：每条连接从指定 IPv6（如 `/64`）或 IPv4 网段中随机选源地址（#17）。
+
+### 修复
+- POST 请求在未指定 `-H 'Content-Type: ...'` 时自动补 `application/x-www-form-urlencoded`（JSON 体用 `application/json`），后端能正常解析 POST 数据（#6）。
+- `-i` 现在支持主机名 / CNAME，会自动解析并遵守 `-4` / `-6`（#11）。
+- 状态栏内存占用在系统统计异常时不再显示 `NaN%`，也不会因此 panic（#21）。
+
+### 性能与内存
+- HTTP/1.1 改为零分配的 keep-alive 请求引擎：每个 worker 只保留一条连接，缓冲区通过 `sync.Pool` 复用。
+- 本机回环实测（`.14` → `.15`，1000 并发、256B 响应）：约 15.1 万 RPS → 约 41.8 万 RPS，峰值内存约 82.8 MB → 43.7 MB。
+- 响应头上限 64KB、分块行上限 4KB、DNS 缓存上限 1024 条；1000 个 worker 持续压测后 goroutine 与文件描述符回到起始水平。
+
+### 依赖
+- 移除长期无人维护的 `fake-useragent`、`goterminal`、`miekg/dns`，改用内置 UA 列表、标准库终端输出和标准库解析器。
+- 升级 `quic-go` 到 v0.66.0，`gopsutil` 升级到 v4，并更新 `golang.org/x/*`。
+
+### 工程
+- `main.go` 按职责拆分为 `flags.go`、`dial.go`、`request.go`、`main.go`，源文件统一为小写下划线命名。
+- 发布产物新增 linux/arm64、macOS（amd64、arm64）、windows/arm64。
+
 ## 0.14
 
 ### Changed — auto mode converges on the real optimum instead of the nearest power of two

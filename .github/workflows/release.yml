@@ -64,14 +64,21 @@ jobs:
             go build -trimpath -ldflags "-s -w" -o dist/webBenchmark_linux_x64 .
           CGO_ENABLED=0 GOOS=linux   GOARCH=arm \
             go build -trimpath -ldflags "-s -w" -o dist/webBenchmark_linux_arm .
+          CGO_ENABLED=0 GOOS=linux   GOARCH=arm64 \
+            go build -trimpath -ldflags "-s -w" -o dist/webBenchmark_linux_arm64 .
+          CGO_ENABLED=0 GOOS=darwin  GOARCH=amd64 \
+            go build -trimpath -ldflags "-s -w" -o dist/webBenchmark_darwin_x64 .
+          CGO_ENABLED=0 GOOS=darwin  GOARCH=arm64 \
+            go build -trimpath -ldflags "-s -w" -o dist/webBenchmark_darwin_arm64 .
+          CGO_ENABLED=0 GOOS=windows GOARCH=arm64 \
+            go build -trimpath -ldflags "-s -w" -o dist/webBenchmark_windows_arm64.exe .
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 \
             go build -trimpath -ldflags "-s -w" -o dist/webBenchmark_x64.exe .
           CGO_ENABLED=0 GOOS=freebsd GOARCH=amd64 \
             go build -trimpath -ldflags "-s -w" -o dist/webBenchmark_bsd_x64.exe .
 
           cd dist
-          sha256sum webBenchmark_linux_x64 webBenchmark_linux_arm \
-                    webBenchmark_x64.exe   webBenchmark_bsd_x64.exe > SHA256SUMS
+          sha256sum webBenchmark_* > SHA256SUMS
           cat SHA256SUMS
           ls -l
 

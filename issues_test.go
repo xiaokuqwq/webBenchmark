@@ -362,10 +362,6 @@ func Test1000WorkersStressAndZeroLeaks(t *testing.T) {
 	var mAfter runtime.MemStats
 	runtime.ReadMemStats(&mAfter)
 
-	t.Logf("1000-worker stress: reqs=%d failed=%d goroutines=%d->%d FDs=%d->%d heap=%.1fMB->%.1fMB",
-		reqs, failed, baseGoroutines, afterGoroutines, baseFDs, afterFDs,
-		float64(mBefore.HeapAlloc)/(1<<20), float64(mAfter.HeapAlloc)/(1<<20))
-
 	if afterGoroutines > baseGoroutines+20 {
 		t.Fatalf("goroutine leak detected: before=%d after=%d", baseGoroutines, afterGoroutines)
 	}
