@@ -10,6 +10,11 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/maintell/webBenchmark/internal/cluster"
+	"github.com/maintell/webBenchmark/internal/engine"
+	"github.com/maintell/webBenchmark/internal/network"
+	"github.com/maintell/webBenchmark/internal/stats"
 )
 
 func main() {
@@ -29,26 +34,26 @@ func main() {
 	}
 
 	// 分布式模式在这里分流：主控与从节点都不需要 -s，也不能落到本机压测分支。
-	if err := validateDistFlags(); err != nil {
+	if err := cluster.ValidateFlags(distConfig()); err != nil {
 		fmt.Fprintf(os.Stderr, "webBenchmark: %v\n", err)
 		os.Exit(2)
 	}
 	if *masterListen != "" {
-		if err := runMasterMode(); err != nil {
+		if err := cluster.RunMasterMode(distConfig()); err != nil {
 			fmt.Fprintf(os.Stderr, "webBenchmark: %v\n", err)
 			os.Exit(1)
 		}
 		return
 	}
-	if agentModeRequested() {
-		if err := runAgentMode(); err != nil {
+	if cluster.AgentModeRequested(distConfig()) {
+		if err := cluster.RunAgentMode(distConfig()); err != nil {
 			fmt.Fprintf(os.Stderr, "webBenchmark: %v\n", err)
 			os.Exit(1)
 		}
 		return
 	}
 
-	mode, err := parseProto(*protoFlag)
+	mode, err := engine.ParseProto(*protoFlag)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "webBenchmark: %v\n", err)
 		os.Exit(2)
@@ -63,13 +68,13 @@ func main() {
 		fmt.Fprintf(os.Stderr, "webBenchmark: %v\n", err)
 		os.Exit(2)
 	}
-	setTargetURL(target)
+	engine.SetTargetURL(target)
 
 	// 一次普通请求就能回答"这台服务器支持到哪一层协议"，而且不污染压测计数。
 	if !*noProbe {
-		report, advertisesH3 := probeProtocol(target)
+		report, advertisesH3 := engine.ProbeProtocol(target)
 		fmt.Fprintf(os.Stderr, "probe: %s\n", report)
-		if mode == protoHTTP3 && !advertisesH3 {
+		if mode == engine.ProtoHTTP3 && !advertisesH3 {
 			// h3 只会通过 Alt-Svc 宣告；没有宣告时 QUIC 多半被挡或没开，
 			// 提前说清楚，免得用户只看到一片超时。
 			fmt.Fprintln(os.Stderr, "warning: the target does not advertise http3 via Alt-Svc, QUIC is probably blocked or not enabled")
@@ -80,111 +85,113 @@ func main() {
 	defer stop()
 
 	if len(*subscribe) > 0 {
-		go subscribeLoop(ctx, *subscribe)
+		go engine.SubscribeLoop(ctx, *subscribe, *detectLocation)
 	}
 	if len(*targetInput) > 0 && *detectLocation {
-		go refreshLocationLoop(ctx, *targetInput)
+		go engine.RefreshLocationLoop(ctx, *targetInput)
 	}
 	if *xforwardfor || *proxySpoof {
 		// 后台预热，绝不放到请求路径上，否则拉取慢时会卡住整个压测。
-		go preloadCountryCIDR(*xforwardCountry)
+		go network.PreloadCountryCIDR(*xforwardCountry)
 	}
 
 	var rateBytes int64
 	if *rateLimit != "" {
-		rateBytes, _ = parseRateLimit(*rateLimit)
+		rateBytes, _ = engine.ParseRateLimit(*rateLimit)
 	}
 	var srcNet *net.IPNet
 	if *srcCIDRFlag != "" {
 		_, srcNet, _ = net.ParseCIDR(*srcCIDRFlag)
 	}
 
-	opts := &benchOptions{
-		postContent:    *postContent,
-		randomPost:     *randomPost,
-		randomSize:     *randomPostSize,
-		referer:        *referer,
-		xforwardfor:    *xforwardfor,
-		customIP:       customIP,
-		headers:        headers,
-		noReuse:        *noReuse,
-		timeout:        time.Duration(*requestTimeout) * time.Second,
-		family:         selectedFamily(),
-		proxySpoof:     *proxySpoof,
-		proto:          mode,
-		recvBuf:        *rcvBuf,
-		raw:            *rawMode,
-		randomQuery:    *randomQuery,
-		iface:          *ifaceName,
-		srcCIDR:        srcNet,
-		rateLimiter:    newByteRateLimiter(rateBytes),
-		rampStep:       *rampStep,
-		rampMinGain:    *rampGain,
-		rampRefineGain: *rampRefineGain,
-		rampWindow:     time.Duration(*rampWindow) * time.Second,
-		rampNoDuel:     !*rampDuelFlag,
+	opts := &engine.Options{
+		PostContent:    *postContent,
+		RandomPost:     *randomPost,
+		RandomSize:     *randomPostSize,
+		Referer:        *referer,
+		XForwardFor:    *xforwardfor,
+		CustomIP:       customIP,
+		Headers:        headers,
+		NoReuse:        *noReuse,
+		Timeout:        time.Duration(*requestTimeout) * time.Second,
+		Family:         selectedFamily(),
+		ProxySpoof:     *proxySpoof,
+		Proto:          mode,
+		RecvBuf:        *rcvBuf,
+		Raw:            *rawMode,
+		RandomQuery:    *randomQuery,
+		Iface:          *ifaceName,
+		SrcCIDR:        srcNet,
+		RateLimiter:    engine.NewByteRateLimiter(rateBytes),
+		RampStep:       *rampStep,
+		RampMinGain:    *rampGain,
+		RampRefineGain: *rampRefineGain,
+		RampWindow:     time.Duration(*rampWindow) * time.Second,
+		RampNoDuel:     !*rampDuelFlag,
 	}
-	if opts.proto != protoHTTP1 && !opts.raw {
-		opts.sharedTransport = newTransport(opts)
-		defer opts.sharedTransport.CloseIdleConnections()
+	if opts.Proto != engine.ProtoHTTP1 && !opts.Raw {
+		opts.SharedTransport = engine.NewTransport(opts)
+		defer opts.SharedTransport.CloseIdleConnections()
 	}
 
 	var wg sync.WaitGroup
 
+	display := displayConfig()
+
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		showStat(ctx)
+		stats.ShowStat(ctx, display)
 	}()
 
-	if opts.raw {
-		opts.rawBudget = rawEncryptedSize(probeContentLength(opts, target, *referer))
-		if opts.rawBudget == 0 {
+	if opts.Raw {
+		opts.RawBudget = engine.RawEncryptedSize(engine.ProbeContentLength(opts, target, *referer))
+		if opts.RawBudget == 0 {
 			fmt.Fprintln(os.Stderr, "raw: response size unknown, re-requests are driven by idle time")
 		}
 	}
 
 	if autoConcurrency() {
 		// 没给 -c 就自己找上限：从小并发起步，逐级提升到吞吐不再增长。
-		start := autoStartConcurrency
+		start := engine.AutoStartConcurrency
 		if len(customIP) > start {
 			start = len(customIP)
 		}
 
 		// 自动模式下允许用单键随时微调并发；终端不支持 raw 模式时静默降级。
-		if restore, ok := startKeyReader(ctx, stop, func(factor float64, label string) {
-			if ramp := activeRamp.Load(); ramp != nil {
+		if restore, ok := engine.StartKeyReader(ctx, stop, func(factor float64, label string) {
+			if ramp := engine.ActiveRamp.Load(); ramp != nil {
 				ramp.Adjust(factor, label)
 			}
 		}); ok {
-			setInteractive(true)
+			engine.SetInteractive(true)
 			defer restore()
 		}
 
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			runAutoRamp(ctx, opts, &wg, start)
+			engine.RunAutoRamp(ctx, opts, &wg, start)
 		}()
 	} else {
 		routines := *count
 		if len(customIP) > 0 && routines < len(customIP) {
 			routines = len(customIP)
 		}
-		setFixedConcurrency(routines)
-		worker := runBenchmark
-		if opts.raw {
-			worker = runRawBenchmark
+		engine.SetFixedConcurrency(routines)
+		worker := engine.RunBenchmark
+		if opts.Raw {
+			worker = engine.RunRawBenchmark
 		}
 		for i := 0; i < routines; i++ {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				worker(ctx, opts, getTargetURL)
+				worker(ctx, opts, engine.GetTargetURL)
 			}()
 		}
 	}
 
 	wg.Wait()
-	TerminalWriter.Reset()
+	display.Writer.Reset()
 }

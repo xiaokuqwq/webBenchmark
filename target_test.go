@@ -1,6 +1,10 @@
 package main
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/maintell/webBenchmark/internal/network"
+)
 
 // 回归 P0-1 的根因：不带 -d 时也必须把 -s 的值作为目标。
 // 旧实现只在 -d / -sub 分支写 TargetUrl，-s 单独使用时目标为空。
@@ -84,12 +88,12 @@ func TestValidateFlagsRejectsPortInCustomIP(t *testing.T) {
 	oldIP := customIP
 	defer func() { customIP = oldIP }()
 
-	customIP = ipArray{"10.0.0.1:8080"}
+	customIP = network.IPArray{"10.0.0.1:8080"}
 	if err := validateFlags(); err == nil {
 		t.Fatal("expected an error for -i containing a port")
 	}
 
-	customIP = ipArray{"10.0.0.1", "::1"}
+	customIP = network.IPArray{"10.0.0.1", "::1"}
 	if err := validateFlags(); err != nil {
 		t.Fatalf("unexpected error for valid addresses: %v", err)
 	}

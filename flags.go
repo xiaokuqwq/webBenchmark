@@ -8,41 +8,14 @@ import (
 	"net/url"
 	"os"
 	"strings"
-	"sync/atomic"
 	"time"
+
+	"github.com/maintell/webBenchmark/internal/cluster"
+	"github.com/maintell/webBenchmark/internal/engine"
+	"github.com/maintell/webBenchmark/internal/network"
 )
 
-const version = "0.15"
-
-type benchOptions struct {
-	postContent     string
-	randomPost      bool
-	randomSize      int
-	referer         string
-	xforwardfor     bool
-	customIP        ipArray
-	headers         headersList
-	noReuse         bool
-	timeout         time.Duration
-	family          ipFamily
-	gate            *limiter
-	proxySpoof      bool
-	proto           protoMode
-	recvBuf         int
-	raw             bool
-	rawBudget       int64
-	randomQuery     bool
-	iface           string
-	srcCIDR         *net.IPNet
-	rateLimiter     *byteRateLimiter
-	sharedTransport roundTripperCloser
-
-	rampStep       float64
-	rampMinGain    float64
-	rampRefineGain float64
-	rampWindow     time.Duration
-	rampNoDuel     bool
-}
+const version = "0.16"
 
 var (
 	h               = flag.Bool("h", false, "show this help")
@@ -72,15 +45,13 @@ var (
 	srcCIDRFlag     = flag.String("src-cidr", "", "source IPv6 or IPv4 CIDR subnet to pick a random local IP per connection, e.g. 2001:db8::/64")
 
 	// 自动模式的收敛参数。分辨率优先于速度：宁可多测几个窗口，也不要停在错的一档。
-	rampStep       = flag.Float64("ramp-step", autoStep, "auto mode: multiplicative concurrency step while climbing, e.g. 1.5 grows 4->6->9->14")
-	rampGain       = flag.Float64("ramp-gain", autoMinGain, "auto mode: relative gain over the peak that still counts as an improvement while climbing")
-	rampRefineGain = flag.Float64("ramp-refine-gain", autoRefineGain, "auto mode: smaller gain that still counts as an improvement during the refine pass")
-	rampWindow     = flag.Int("ramp-window", int(autoWindow/time.Second), "auto mode: length of one measurement window in seconds")
+	rampStep       = flag.Float64("ramp-step", engine.AutoStep, "auto mode: multiplicative concurrency step while climbing, e.g. 1.5 grows 4->6->9->14")
+	rampGain       = flag.Float64("ramp-gain", engine.AutoMinGain, "auto mode: relative gain over the peak that still counts as an improvement while climbing")
+	rampRefineGain = flag.Float64("ramp-refine-gain", engine.AutoRefineGain, "auto mode: smaller gain that still counts as an improvement during the refine pass")
+	rampWindow     = flag.Int("ramp-window", int(engine.AutoWindow/time.Second), "auto mode: length of one measurement window in seconds")
 	rampDuelFlag   = flag.Bool("ramp-duel", true, "auto mode: before settling, measure the chosen level and one step above with the same number of windows and keep the faster one")
-	TerminalWriter = newTerminalWriter(os.Stdout)
-	customIP       ipArray
-	headers        headersList
-	targetURL      atomic.Value // string
+	customIP       network.IPArray
+	headers        engine.HeadersList
 
 	// 分布式模式。主控只开一个 HTTPS 端口，从节点只向外连接。
 	masterListen      = flag.String("master", "", "run as the master node (web console + agent control plane), e.g. -master 0.0.0.0:8443")
@@ -97,41 +68,6 @@ var (
 	joinTTLMin        = flag.Int("join-ttl", 30, "join token lifetime in minutes")
 	agentBinaryPath   = flag.String("agent-binary", "", "path to the agent binary used by the ssh installer; defaults to the running executable")
 )
-
-func setTargetURL(s string) {
-	if s != "" {
-		targetURL.Store(s)
-	}
-}
-
-func getTargetURL() string {
-	if v, ok := targetURL.Load().(string); ok {
-		return v
-	}
-	return ""
-}
-
-// ipFamily 限制目标解析出来的地址族。
-// 双栈环境里一条地址族可能通但极慢（实测某 VPS 到 Cloudflare 的 IPv6 只有
-// 15 KB/s，IPv4 有 514 Mbps），而 Go 默认优先 IPv6，量出来会差几个数量级。
-type ipFamily int
-
-const (
-	familyAny ipFamily = iota
-	familyIPv4
-	familyIPv6
-)
-
-func (f ipFamily) String() string {
-	switch f {
-	case familyIPv4:
-		return "IPv4"
-	case familyIPv6:
-		return "IPv6"
-	default:
-		return "any"
-	}
-}
 
 func usage() {
 	fmt.Fprintf(os.Stderr, `webBenchmark version: %s
@@ -186,19 +122,11 @@ func autoConcurrency() bool {
 // 而 Go 只要发现 AAAA 就优先用 IPv6 且不会因为慢而回退，
 // 于是同一个目标能测出相差几个数量级的结果（实测某 VPS 差约 2000 倍）。
 // 作为一个测速工具，默认值必须稳定可解释，所以只有显式 -6 才走 IPv6。
-func selectedFamily() ipFamily {
+func selectedFamily() network.Family {
 	if *forceIPv6 {
-		return familyIPv6
+		return network.FamilyIPv6
 	}
-	return familyIPv4
-}
-
-// familyHint 在目标没有所需地址族时给出下一步怎么做。
-func familyHint(f ipFamily) string {
-	if f == familyIPv6 {
-		return "drop -6 to use the default IPv4"
-	}
-	return "add -6 if the target is IPv6 only"
+	return network.FamilyIPv4
 }
 
 // validateFlags 把明显写错的参数挡在启动阶段，而不是让它们变成静默空转。
@@ -248,12 +176,12 @@ func validateFlags() error {
 		}
 	}
 	if *rateLimit != "" {
-		if _, err := parseRateLimit(*rateLimit); err != nil {
+		if _, err := engine.ParseRateLimit(*rateLimit); err != nil {
 			return err
 		}
 	}
 	if *ifaceName != "" {
-		if _, err := resolveInterfaceIP(*ifaceName, selectedFamily()); err != nil {
+		if _, err := network.ResolveInterfaceIP(*ifaceName, selectedFamily()); err != nil {
 			return err
 		}
 	}
@@ -269,7 +197,7 @@ func validateFlags() error {
 // 于是 `webBenchmark -s <url>` 拿到空串，http.NewRequest 全部失败后满核空转。
 func resolveTarget() (string, error) {
 	if len(*subscribe) > 0 {
-		body := Subscribe(*subscribe)
+		body := engine.Subscribe(*subscribe)
 		if body == "" {
 			return "", fmt.Errorf("subscribe %s returned no target", *subscribe)
 		}
@@ -286,7 +214,7 @@ func pickTarget(raw string) string {
 	if !*detectLocation {
 		return raw
 	}
-	if loc := GetHttpLocation(raw); loc != "" {
+	if loc := engine.GetHttpLocation(raw); loc != "" {
 		return loc
 	}
 	return raw
@@ -304,4 +232,26 @@ func validateTarget(raw string) error {
 		return fmt.Errorf("target %q has no host", raw)
 	}
 	return nil
+}
+
+// distConfig copies the distributed-mode flags into the dist package config.
+func distConfig() cluster.Config {
+	return cluster.Config{
+		Version:       version,
+		MasterListen:  *masterListen,
+		Agent:         *agentFlag,
+		Join:          *joinString,
+		MasterURL:     *masterURL,
+		JoinToken:     *joinToken,
+		CAFingerprint: *caFingerprint,
+		CACertFile:    *caCertFile,
+		Data:          *distData,
+		NodeName:      *nodeName,
+		AdminPassword: *distAdminPassword,
+		MasterSAN:     *masterSAN,
+		JoinTTLMin:    *joinTTLMin,
+		AgentBinary:   *agentBinaryPath,
+		TargetInput:   *targetInput,
+		Subscribe:     *subscribe,
+	}
 }

@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.16
+
+### 工程
+- 源码按职责拆到 `internal/` 子包，根目录只保留命令行入口：
+  - `internal/network`：DNS 查询、地址族、IP/CIDR 随机源地址、网卡绑定、socket 选项与拨号。
+  - `internal/engine`：HTTP/1.1 快速引擎、HTTP/2、HTTP/3、raw 模式、自动并发爬坡、超时与限速、请求构造。
+  - `internal/stats`：计数器、错误记录、字节格式化与终端状态栏。
+  - `internal/cluster`：分布式主控、从节点、控制台、鉴权、PKI、SSH 安装与 WebSocket。
+- 去掉原来的通用 `util` 包：请求头、随机串、限速解析归入 `internal/engine`，IP 列表与 IPv4 格式化归入 `internal/network`，文本截断与字节显示归入 `internal/stats`。
+- 分布式模式改为通过 `cluster.Config` 接收命令行参数，不再直接读全局 flag；状态栏通过 `stats.Display` 取目标与模式，不再反向依赖入口。
+- 各压测路径重复的 TLS 客户端配置合并为 `clientTLSConfig`。
+- 行为与命令行参数和 0.15 一致。
+
 ## 0.15
 
 ### 新增

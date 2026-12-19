@@ -14,6 +14,10 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/maintell/webBenchmark/internal/engine"
+	"github.com/maintell/webBenchmark/internal/network"
+	"github.com/maintell/webBenchmark/internal/stats"
 )
 
 func countOpenFDs(t *testing.T) int {
@@ -39,8 +43,8 @@ func TestPostDefaultContentType(t *testing.T) {
 
 	// Form POST via fast HTTP/1.1
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-	opts := &benchOptions{proto: protoHTTP1, postContent: "www=123&q=321", timeout: 5 * time.Second}
-	runBenchmark(ctx, opts, func() string { return srv.URL })
+	opts := &engine.Options{Proto: engine.ProtoHTTP1, PostContent: "www=123&q=321", Timeout: 5 * time.Second}
+	engine.RunBenchmark(ctx, opts, func() string { return srv.URL })
 	cancel()
 
 	if ct, _ := gotCT.Load().(string); ct != "application/x-www-form-urlencoded" {
@@ -51,12 +55,12 @@ func TestPostDefaultContentType(t *testing.T) {
 	}
 
 	// JSON POST gets application/json
-	if ct := defaultPostContentType("{\"www\":1}", nil); ct != "application/json" {
+	if ct := engine.DefaultPostContentType("{\"www\":1}", nil); ct != "application/json" {
 		t.Fatalf("expected application/json, got %q", ct)
 	}
 	// Explicit -H Content-Type is preserved
-	custom := headersList{{key: "Content-Type", value: "text/plain"}}
-	if ct := defaultPostContentType("{\"www\":1}", custom); ct != "" {
+	custom := engine.HeadersList{{Key: "Content-Type", Value: "text/plain"}}
+	if ct := engine.DefaultPostContentType("{\"www\":1}", custom); ct != "" {
 		t.Fatalf("expected empty default when Content-Type already set, got %q", ct)
 	}
 }
@@ -75,12 +79,12 @@ func TestParseRateLimitAndThrottle(t *testing.T) {
 		"100kB": 100 << 10,
 	}
 	for in, want := range cases {
-		got, err := parseRateLimit(in)
+		got, err := engine.ParseRateLimit(in)
 		if err != nil || got != want {
-			t.Fatalf("parseRateLimit(%q) = (%d, %v), want (%d, nil)", in, got, err, want)
+			t.Fatalf("ParseRateLimit(%q) = (%d, %v), want (%d, nil)", in, got, err, want)
 		}
 	}
-	if _, err := parseRateLimit("notarate"); err == nil {
+	if _, err := engine.ParseRateLimit("notarate"); err == nil {
 		t.Fatal("expected error for invalid rate spec")
 	}
 
@@ -92,17 +96,17 @@ func TestParseRateLimitAndThrottle(t *testing.T) {
 	defer srv.Close()
 
 	// Limit to 200 KB/s for 600ms -> should download roughly <= 250 KB (with burst).
-	beforeBytes := stats.bytes.Load()
+	beforeBytes := stats.Stats.Bytes.Load()
 	ctx, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
-	opts := &benchOptions{
-		proto:       protoHTTP1,
-		timeout:     5 * time.Second,
-		rateLimiter: newByteRateLimiter(200 << 10),
+	opts := &engine.Options{
+		Proto:       engine.ProtoHTTP1,
+		Timeout:     5 * time.Second,
+		RateLimiter: engine.NewByteRateLimiter(200 << 10),
 	}
-	runBenchmark(ctx, opts, func() string { return srv.URL })
+	engine.RunBenchmark(ctx, opts, func() string { return srv.URL })
 	cancel()
 
-	downloaded := stats.bytes.Load() - beforeBytes
+	downloaded := stats.Stats.Bytes.Load() - beforeBytes
 	if downloaded == 0 {
 		t.Fatal("expected some bytes downloaded under rate limit")
 	}
@@ -121,13 +125,13 @@ func TestCustomIPResolvesHostname(t *testing.T) {
 	defer srv.Close()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-	opts := &benchOptions{
-		proto:    protoHTTP1,
-		customIP: ipArray{"localhost"},
-		family:   familyIPv4,
-		timeout:  5 * time.Second,
+	opts := &engine.Options{
+		Proto:    engine.ProtoHTTP1,
+		CustomIP: network.IPArray{"localhost"},
+		Family:   network.FamilyIPv4,
+		Timeout:  5 * time.Second,
 	}
-	runBenchmark(ctx, opts, func() string { return srv.URL })
+	engine.RunBenchmark(ctx, opts, func() string { return srv.URL })
 	cancel()
 
 	if hits.Load() == 0 {
@@ -148,8 +152,8 @@ func TestRandomQueryParameter(t *testing.T) {
 	defer srv.Close()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
-	opts := &benchOptions{proto: protoHTTP1, randomQuery: true, timeout: 5 * time.Second}
-	runBenchmark(ctx, opts, func() string { return srv.URL + "/path?a=1" })
+	opts := &engine.Options{Proto: engine.ProtoHTTP1, RandomQuery: true, Timeout: 5 * time.Second}
+	engine.RunBenchmark(ctx, opts, func() string { return srv.URL + "/path?a=1" })
 	cancel()
 
 	mu.Lock()
@@ -172,7 +176,7 @@ func TestRandomIPFromNetIPv6AndIPv4(t *testing.T) {
 	}
 	seen := make(map[string]struct{}, 64)
 	for i := 0; i < 64; i++ {
-		ip := randomIPFromNet(v6Net)
+		ip := network.RandomIPFromNet(v6Net)
 		if ip == nil || !v6Net.Contains(ip) {
 			t.Fatalf("generated IPv6 %v outside %v", ip, v6Net)
 		}
@@ -187,7 +191,7 @@ func TestRandomIPFromNetIPv6AndIPv4(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 0; i < 32; i++ {
-		ip := randomIPFromNet(v4Net)
+		ip := network.RandomIPFromNet(v4Net)
 		if ip == nil || !v4Net.Contains(ip) {
 			t.Fatalf("generated IPv4 %v outside %v", ip, v4Net)
 		}
@@ -196,14 +200,14 @@ func TestRandomIPFromNetIPv6AndIPv4(t *testing.T) {
 
 // Issue #18 & #20: -iface resolves loopback interface and dials through it.
 func TestInterfaceBindingLoopback(t *testing.T) {
-	ip, err := resolveInterfaceIP("lo", familyIPv4)
+	ip, err := network.ResolveInterfaceIP("lo", network.FamilyIPv4)
 	if err != nil {
 		t.Fatalf("resolveInterfaceIP(lo, IPv4) failed: %v", err)
 	}
 	if !ip.IsLoopback() {
 		t.Fatalf("expected loopback IP, got %v", ip)
 	}
-	if _, err := resolveInterfaceIP("nonexistent-iface-xyz", familyIPv4); err == nil {
+	if _, err := network.ResolveInterfaceIP("nonexistent-iface-xyz", network.FamilyIPv4); err == nil {
 		t.Fatal("expected error for nonexistent interface")
 	}
 
@@ -215,8 +219,8 @@ func TestInterfaceBindingLoopback(t *testing.T) {
 	defer srv.Close()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
-	opts := &benchOptions{proto: protoHTTP1, iface: "lo", family: familyIPv4, timeout: 5 * time.Second}
-	runBenchmark(ctx, opts, func() string { return srv.URL })
+	opts := &engine.Options{Proto: engine.ProtoHTTP1, Iface: "lo", Family: network.FamilyIPv4, Timeout: 5 * time.Second}
+	engine.RunBenchmark(ctx, opts, func() string { return srv.URL })
 	cancel()
 
 	if hits.Load() == 0 {
@@ -239,13 +243,13 @@ func TestFastHTTP1ChunkedAndHeaderCap(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	beforeReq := stats.requests.Load()
+	beforeReq := stats.Stats.Requests.Load()
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
-	opts := &benchOptions{proto: protoHTTP1, timeout: 5 * time.Second}
-	runBenchmark(ctx, opts, func() string { return srv.URL })
+	opts := &engine.Options{Proto: engine.ProtoHTTP1, Timeout: 5 * time.Second}
+	engine.RunBenchmark(ctx, opts, func() string { return srv.URL })
 	cancel()
 
-	if stats.requests.Load() <= beforeReq {
+	if stats.Stats.Requests.Load() <= beforeReq {
 		t.Fatal("expected chunked HTTP/1.1 requests to succeed")
 	}
 
@@ -277,11 +281,11 @@ func TestFastHTTP1ChunkedAndHeaderCap(t *testing.T) {
 		}
 	}()
 
-	beforeFail := stats.failed.Load()
+	beforeFail := stats.Stats.Failed.Load()
 	ctx2, cancel2 := context.WithTimeout(context.Background(), 200*time.Millisecond)
-	runBenchmark(ctx2, opts, func() string { return "http://" + ln.Addr().String() + "/" })
+	engine.RunBenchmark(ctx2, opts, func() string { return "http://" + ln.Addr().String() + "/" })
 	cancel2()
-	if stats.failed.Load() <= beforeFail {
+	if stats.Stats.Failed.Load() <= beforeFail {
 		t.Fatal("expected oversized headers (>64KB) to be rejected as failure")
 	}
 }
@@ -314,19 +318,19 @@ func Test1000WorkersStressAndZeroLeaks(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 	defer cancel()
 
-	opts := &benchOptions{
-		proto:       protoHTTP1,
-		xforwardfor: true,
-		timeout:     5 * time.Second,
+	opts := &engine.Options{
+		Proto:       engine.ProtoHTTP1,
+		XForwardFor: true,
+		Timeout:     5 * time.Second,
 	}
 
-	beforeFailed := stats.failed.Load()
+	beforeFailed := stats.Stats.Failed.Load()
 	var wg sync.WaitGroup
 	wg.Add(workers)
 	for i := 0; i < workers; i++ {
 		go func() {
 			defer wg.Done()
-			runBenchmark(ctx, opts, func() string { return srv.URL })
+			engine.RunBenchmark(ctx, opts, func() string { return srv.URL })
 		}()
 	}
 
@@ -343,7 +347,7 @@ func Test1000WorkersStressAndZeroLeaks(t *testing.T) {
 	}
 
 	reqs := serverReqs.Load()
-	failed := stats.failed.Load() - beforeFailed
+	failed := stats.Stats.Failed.Load() - beforeFailed
 	if reqs < 10000 {
 		t.Fatalf("expected >= 10,000 real requests from 1000 workers, got %d", reqs)
 	}

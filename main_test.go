@@ -11,11 +11,15 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/maintell/webBenchmark/internal/engine"
+	"github.com/maintell/webBenchmark/internal/network"
+	"github.com/maintell/webBenchmark/internal/stats"
 )
 
 // runFor 跑一小段压测，并断言 ctx 取消后 goroutine 确实退出了
 // （对应 Ctrl+C 能干净收尾，旧代码里 wg.Done() 永远走不到）。
-func runFor(t *testing.T, d time.Duration, opts *benchOptions, target string) {
+func runFor(t *testing.T, d time.Duration, opts *engine.Options, target string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), d)
 	defer cancel()
@@ -23,7 +27,7 @@ func runFor(t *testing.T, d time.Duration, opts *benchOptions, target string) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		runBenchmark(ctx, opts, func() string { return target })
+		engine.RunBenchmark(ctx, opts, func() string { return target })
 	}()
 
 	select {
@@ -44,7 +48,7 @@ func TestRunBenchmarkSendsRequestsWithoutDetectLocation(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	opts := &benchOptions{referer: srv.URL}
+	opts := &engine.Options{Referer: srv.URL}
 	runFor(t, 500*time.Millisecond, opts, srv.URL+"/probe")
 
 	if hits.Load() == 0 {
@@ -61,7 +65,7 @@ func TestRunBenchmarkCustomIPKeepsPort(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	opts := &benchOptions{customIP: ipArray{"127.0.0.1"}}
+	opts := &engine.Options{CustomIP: network.IPArray{"127.0.0.1"}}
 	runFor(t, 500*time.Millisecond, opts, srv.URL+"/ips")
 
 	if hits.Load() == 0 {
@@ -78,7 +82,7 @@ func TestRunBenchmarkHTTPSWithCustomIP(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	opts := &benchOptions{customIP: ipArray{"127.0.0.1"}}
+	opts := &engine.Options{CustomIP: network.IPArray{"127.0.0.1"}}
 	runFor(t, 500*time.Millisecond, opts, srv.URL+"/tls")
 
 	if hits.Load() == 0 {
@@ -95,7 +99,7 @@ func TestNewDialerKeepsRequestedPort(t *testing.T) {
 	port := probe.Addr().(*net.TCPAddr).Port
 	probe.Close()
 
-	dial := newDialer(ipArray{"127.0.0.1"}, familyAny, 0)
+	dial := network.NewDialer(network.IPArray{"127.0.0.1"}, network.FamilyAny, 0)
 	conn, err := dial(context.Background(), "tcp", net.JoinHostPort("example.invalid", strconv.Itoa(port)))
 	if err == nil {
 		conn.Close()
@@ -113,10 +117,10 @@ func TestApplyCustomHeadersRandomizesKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	applyCustomHeaders(req, headersList{{key: "Random12", value: "fixed"}})
+	engine.ApplyCustomHeaders(req, engine.HeadersList{{Key: "Random12", Value: "fixed"}})
 
 	if got := req.Header.Get("Random12"); got != "" {
-		t.Fatalf("literal Random12 header should not be sent, got %q", got)
+		t.Fatalf("literal Random12 Header should not be sent, got %q", got)
 	}
 
 	found := false
@@ -124,12 +128,12 @@ func TestApplyCustomHeadersRandomizesKey(t *testing.T) {
 		if key == "Cookie" || len(key) != 12 {
 			continue
 		}
-		if strings.Trim(key, letterBytes) == "" && len(values) == 1 && values[0] == "fixed" {
+		if strings.Trim(key, engine.LetterBytes) == "" && len(values) == 1 && values[0] == "fixed" {
 			found = true
 		}
 	}
 	if !found {
-		t.Fatalf("expected a randomized 12 letter header carrying %q, got %v", "fixed", req.Header)
+		t.Fatalf("expected a randomized 12 letter Header carrying %q, got %v", "fixed", req.Header)
 	}
 }
 
@@ -138,13 +142,13 @@ func TestApplyCustomHeadersRandomizesValue(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	applyCustomHeaders(req, headersList{{key: "sign", value: "Random16"}})
+	engine.ApplyCustomHeaders(req, engine.HeadersList{{Key: "sign", Value: "Random16"}})
 
 	got := req.Header.Get("sign")
 	if len(got) != 16 {
 		t.Fatalf("expected a 16 letter sign, got %q", got)
 	}
-	if strings.Trim(got, letterBytes) != "" {
+	if strings.Trim(got, engine.LetterBytes) != "" {
 		t.Fatalf("sign should only contain letters, got %q", got)
 	}
 }
@@ -164,28 +168,28 @@ func TestSendOnceCountsTruncatedBodyAsFailure(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	opts := &benchOptions{timeout: 150 * time.Millisecond}
-	transport := newTransport(opts)
+	opts := &engine.Options{Timeout: 150 * time.Millisecond}
+	transport := engine.NewTransport(opts)
 	defer transport.CloseIdleConnections()
 	// 和线上一致：不设 client.Timeout，让空闲看门去发现"再也没有数据进来"。
 	client := &http.Client{Transport: transport}
 
-	beforeFailed := stats.failed.Load()
-	beforeTimedOut := stats.timedOut.Load()
-	beforeRequests := stats.requests.Load()
+	beforeFailed := stats.Stats.Failed.Load()
+	beforeTimedOut := stats.Stats.TimedOut.Load()
+	beforeRequests := stats.Stats.Requests.Load()
 
-	if sendOnce(context.Background(), client, opts, srv.URL) {
+	if engine.SendOnce(context.Background(), client, opts, srv.URL) {
 		t.Fatal("a truncated body must not be reported as a successful request")
 	}
-	if got := stats.failed.Load(); got != beforeFailed+1 {
+	if got := stats.Stats.Failed.Load(); got != beforeFailed+1 {
 		t.Fatalf("failed counter = %d, want %d", got, beforeFailed+1)
 	}
 	// 半截卡住属于"我们自己的秒表到点"，要单独计入 timeout，
 	// 不能和"目标拒绝"混成一个数字。
-	if got := stats.timedOut.Load(); got != beforeTimedOut+1 {
+	if got := stats.Stats.TimedOut.Load(); got != beforeTimedOut+1 {
 		t.Fatalf("timedOut counter = %d, want %d", got, beforeTimedOut+1)
 	}
-	if got := stats.requests.Load(); got != beforeRequests {
+	if got := stats.Stats.Requests.Load(); got != beforeRequests {
 		t.Fatalf("requests counter = %d, want it to stay at %d", got, beforeRequests)
 	}
 }
@@ -210,13 +214,13 @@ func TestSendOnceToleratesSlowButSteadyBody(t *testing.T) {
 	defer srv.Close()
 
 	// 空闲阈值给到单次间隔的 6 倍：机器负载再高，也不能靠"这一格刚好没卡"来过。
-	opts := &benchOptions{timeout: 300 * time.Millisecond}
-	transport := newTransport(opts)
+	opts := &engine.Options{Timeout: 300 * time.Millisecond}
+	transport := engine.NewTransport(opts)
 	defer transport.CloseIdleConnections()
 	// 线上就是这么建的：不设 client.Timeout，超时完全交给空闲看门。
 	client := &http.Client{Transport: transport}
 
-	if !sendOnce(context.Background(), client, opts, srv.URL) {
+	if !engine.SendOnce(context.Background(), client, opts, srv.URL) {
 		t.Fatal("a steady body that outlives -t must not be counted as a failure")
 	}
 }
@@ -229,21 +233,21 @@ func TestSendOnceCountsErrorStatusAsRejected(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	opts := &benchOptions{timeout: 2 * time.Second}
-	transport := newTransport(opts)
+	opts := &engine.Options{Timeout: 2 * time.Second}
+	transport := engine.NewTransport(opts)
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport}
 
-	beforeRejected := stats.rejected.Load()
-	beforeRequests := stats.requests.Load()
+	beforeRejected := stats.Stats.Rejected.Load()
+	beforeRequests := stats.Stats.Requests.Load()
 
-	if sendOnce(context.Background(), client, opts, srv.URL) {
+	if engine.SendOnce(context.Background(), client, opts, srv.URL) {
 		t.Fatal("a 403 response must not be reported as a successful request")
 	}
-	if got := stats.rejected.Load(); got != beforeRejected+1 {
+	if got := stats.Stats.Rejected.Load(); got != beforeRejected+1 {
 		t.Fatalf("rejected counter = %d, want %d", got, beforeRejected+1)
 	}
-	if got := stats.requests.Load(); got != beforeRequests {
+	if got := stats.Stats.Requests.Load(); got != beforeRequests {
 		t.Fatalf("requests counter = %d, want it to stay at %d", got, beforeRequests)
 	}
 }
@@ -263,13 +267,13 @@ func TestSendOnceKeepsConnectionReusable(t *testing.T) {
 	srv.Start()
 	defer srv.Close()
 
-	opts := &benchOptions{timeout: 2 * time.Second}
-	transport := newTransport(opts)
+	opts := &engine.Options{Timeout: 2 * time.Second}
+	transport := engine.NewTransport(opts)
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport}
 
 	for i := 0; i < 5; i++ {
-		if !sendOnce(context.Background(), client, opts, srv.URL) {
+		if !engine.SendOnce(context.Background(), client, opts, srv.URL) {
 			t.Fatalf("request %d failed", i)
 		}
 	}
@@ -285,12 +289,12 @@ func TestApplyProxyHeadersSpoofsEveryCommonHeader(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	applyProxyHeaders(req)
+	engine.ApplyProxyHeaders(req)
 
-	for _, name := range proxyHeaderNames {
+	for _, name := range engine.ProxyHeaderNames {
 		got := req.Header.Get(name)
 		if net.ParseIP(got) == nil {
-			t.Errorf("header %s = %q, want a valid ip", name, got)
+			t.Errorf("Header %s = %q, want a valid ip", name, got)
 		}
 	}
 
@@ -311,26 +315,26 @@ func TestApplyProxyHeadersSpoofsEveryCommonHeader(t *testing.T) {
 func TestProxySpoofTakesPrecedenceOverXForwardFor(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("CF-Connecting-IP") == "" {
-			t.Error("expected the wide proxy header set to be applied")
+			t.Error("expected the wide proxy Header set to be applied")
 		}
 		w.Write([]byte("ok"))
 	}))
 	defer srv.Close()
 
-	opts := &benchOptions{proxySpoof: true, xforwardfor: true, timeout: 5 * time.Second}
-	transport := newTransport(opts)
+	opts := &engine.Options{ProxySpoof: true, XForwardFor: true, Timeout: 5 * time.Second}
+	transport := engine.NewTransport(opts)
 	defer transport.CloseIdleConnections()
-	client := &http.Client{Transport: transport, Timeout: opts.timeout}
+	client := &http.Client{Transport: transport, Timeout: opts.Timeout}
 
-	if !sendOnce(context.Background(), client, opts, srv.URL) {
+	if !engine.SendOnce(context.Background(), client, opts, srv.URL) {
 		t.Fatal("request should succeed")
 	}
 }
 
 // -t 0 表示不设超时，客户端不能因此退化成默认的无限等待以外的东西。
 func TestBenchmarkOptionsTimeoutZeroMeansNoTimeout(t *testing.T) {
-	opts := &benchOptions{timeout: 0}
-	client := &http.Client{Transport: newTransport(opts), Timeout: opts.timeout}
+	opts := &engine.Options{Timeout: 0}
+	client := &http.Client{Transport: engine.NewTransport(opts), Timeout: opts.Timeout}
 	defer client.Transport.(*http.Transport).CloseIdleConnections()
 
 	if client.Timeout != 0 {
@@ -352,18 +356,18 @@ func TestDialFamilyIPv4ReachesV4OnlyListener(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	conn, err := dialFamily(context.Background(), &net.Dialer{Timeout: 3 * time.Second},
-		"tcp", "localhost", port, familyIPv4)
+	conn, err := network.DialFamily(context.Background(), &net.Dialer{Timeout: 3 * time.Second},
+		"tcp", "localhost", port, network.FamilyIPv4)
 	if err != nil {
-		t.Fatalf("dialFamily IPv4 to localhost:%s failed: %v", port, err)
+		t.Fatalf("network.DialFamily IPv4 to localhost:%s failed: %v", port, err)
 	}
 	conn.Close()
 }
 
 func TestDialFamilyRejectsFamilyWithoutAddress(t *testing.T) {
 	// 127.0.0.1 只有 IPv4，要求 IPv6 时必须明确报错，而不是悄悄回退到 IPv4。
-	_, err := dialFamily(context.Background(), &net.Dialer{Timeout: 3 * time.Second},
-		"tcp", "127.0.0.1", "9", familyIPv6)
+	_, err := network.DialFamily(context.Background(), &net.Dialer{Timeout: 3 * time.Second},
+		"tcp", "127.0.0.1", "9", network.FamilyIPv6)
 	if err == nil {
 		t.Fatal("expected an error when no IPv6 address exists")
 	}
@@ -376,42 +380,38 @@ func TestDialFamilyRejectsFamilyWithoutAddress(t *testing.T) {
 // 以前错误只进了计数器，用 -6 测一个只有 IPv4 的目标时，
 // 用户只看到 Failed 在涨，完全不知道是地址族不匹配。
 func TestReportErrorDedupesAndKeepsLast(t *testing.T) {
-	errMu.Lock()
-	seenError = make(map[string]struct{})
-	lastError = ""
-	errMu.Unlock()
+	stats.ResetSeenErrors()
+	stats.ClearLastError()
 
-	reportError(errors.New("dial boom"))
-	reportError(errors.New("dial boom"))
-	reportError(errors.New("second boom"))
+	stats.ReportError(errors.New("dial boom"))
+	stats.ReportError(errors.New("dial boom"))
+	stats.ReportError(errors.New("second boom"))
 
-	errMu.Lock()
-	defer errMu.Unlock()
-	if len(seenError) != 2 {
-		t.Fatalf("distinct errors = %d, want 2 (duplicates must not be re-printed)", len(seenError))
+	if stats.SeenErrorCount() != 2 {
+		t.Fatalf("distinct errors = %d, want 2 (duplicates must not be re-printed)", stats.SeenErrorCount())
 	}
-	if lastError != "second boom" {
-		t.Fatalf("lastError = %q, want the most recent message", lastError)
+	if stats.LastErrorMessage() != "second boom" {
+		t.Fatalf("lastError = %q, want the most recent message", stats.LastErrorMessage())
 	}
 }
 
 func TestShortText(t *testing.T) {
-	if got := shortText("a\r\nb", 10); got != "a  b" {
-		t.Errorf("shortText should flatten newlines, got %q", got)
+	if got := stats.ShortText("a\r\nb", 10); got != "a  b" {
+		t.Errorf("ShortText should flatten newlines, got %q", got)
 	}
 	long := strings.Repeat("x", 200)
-	got := shortText(long, 10)
+	got := stats.ShortText(long, 10)
 	if got != "xxxxxxxxxx..." {
-		t.Errorf("shortText should truncate with an ellipsis, got %q", got)
+		t.Errorf("ShortText should truncate with an ellipsis, got %q", got)
 	}
 }
 
 func TestFamilyHint(t *testing.T) { // 默认 IPv4 遇到只有 IPv6 的目标时要能提示加 -6；
 	// 反过来要求 IPv6 但目标没有 AAAA 时要提示去掉 -6。
-	if got := familyHint(familyIPv4); !strings.Contains(got, "-6") {
+	if got := network.FamilyHint(network.FamilyIPv4); !strings.Contains(got, "-6") {
 		t.Errorf("IPv4 hint should mention -6, got %q", got)
 	}
-	if got := familyHint(familyIPv6); !strings.Contains(got, "IPv4") {
+	if got := network.FamilyHint(network.FamilyIPv6); !strings.Contains(got, "IPv4") {
 		t.Errorf("IPv6 hint should mention IPv4, got %q", got)
 	}
 }
@@ -422,24 +422,46 @@ func TestSelectedFamily(t *testing.T) {
 
 	// 默认必须是 IPv4：双栈环境下 IPv6 常常通但极慢，而 Go 不会因为慢而回退。
 	*forceIPv4, *forceIPv6 = false, false
-	if got := selectedFamily(); got != familyIPv4 {
+	if got := selectedFamily(); got != network.FamilyIPv4 {
 		t.Errorf("default family = %v, want IPv4", got)
 	}
 
 	// 显式 -4 与默认一致，只是让脚本更自解释。
 	*forceIPv4, *forceIPv6 = true, false
-	if got := selectedFamily(); got != familyIPv4 {
+	if got := selectedFamily(); got != network.FamilyIPv4 {
 		t.Errorf("-4 family = %v, want IPv4", got)
 	}
 
 	// 只有显式 -6 才走 IPv6。
 	*forceIPv4, *forceIPv6 = false, true
-	if got := selectedFamily(); got != familyIPv6 {
+	if got := selectedFamily(); got != network.FamilyIPv6 {
 		t.Errorf("-6 family = %v, want IPv6", got)
 	}
 
 	*forceIPv4, *forceIPv6 = true, true
 	if err := validateFlags(); err == nil {
 		t.Error("expected an error when both -4 and -6 are given")
+	}
+}
+
+func TestAutoConcurrency(t *testing.T) {
+	old := *count
+	defer func() { *count = old }()
+
+	cases := []struct {
+		count int
+		want  bool
+	}{
+		{0, true},  // 默认值：自动
+		{-1, true}, // 负数没有意义，交给 validateFlags 拦下，这里同样按自动
+		{1, false},
+		{16, false},
+		{256, false},
+	}
+	for _, c := range cases {
+		*count = c.count
+		if got := autoConcurrency(); got != c.want {
+			t.Errorf("autoConcurrency(count=%d) = %v, want %v", c.count, got, c.want)
+		}
 	}
 }
