@@ -1,25 +1,23 @@
 package main
 
 import (
+	"context"
 	"net"
 	"time"
-
-	"github.com/miekg/dns"
 )
 
-// nslookup 返回 targetAddress 的地址列表，元素是纯 IP 字符串。
-// 查 A 还是 AAAA 跟随当前地址族，状态栏显示的就是真正在用的那种地址。
+// nslookup returns resolved IP strings for targetAddress using the selected
+// address family and custom DNS server. Uses Go's stdlib pure-Go resolver
+// instead of miekg/dns, automatically following CNAMEs without panicking.
 func nslookup(targetAddress, server string) []string {
-	qtype := uint16(dns.TypeA)
+	network := "ip4"
 	if selectedFamily() == familyIPv6 {
-		qtype = dns.TypeAAAA
+		network = "ip6"
 	}
-	return lookupByType(targetAddress, server, qtype)
+	return lookupByNetwork(targetAddress, server, network)
 }
 
-// lookupByType 按指定记录类型查询。以前这里把整条资源记录
-// （"name.\t3600\tIN\tA\t1.2.3.4"）当 IP 返回，还会把耗时打到 stdout 破坏 TUI。
-func lookupByType(targetAddress, server string, qtype uint16) []string {
+func lookupByNetwork(targetAddress, server, network string) []string {
 	if server == "" {
 		server = "8.8.8.8"
 	}
@@ -27,26 +25,25 @@ func lookupByType(targetAddress, server string, qtype uint16) []string {
 		server = net.JoinHostPort(server, "53")
 	}
 
-	c := dns.Client{Timeout: 5 * time.Second}
-	m := dns.Msg{}
-	m.SetQuestion(dns.Fqdn(targetAddress), qtype)
-
-	r, _, err := c.Exchange(&m, server)
-	if err != nil || r == nil {
-		return nil
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	r := &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, proto, _ string) (net.Conn, error) {
+			return dialer.DialContext(ctx, proto, server)
+		},
 	}
 
-	var res []string
-	for _, ans := range r.Answer {
-		switch a := ans.(type) {
-		case *dns.A:
-			if a.A != nil {
-				res = append(res, a.A.String())
-			}
-		case *dns.AAAA:
-			if a.AAAA != nil {
-				res = append(res, a.AAAA.String())
-			}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	ips, err := r.LookupIP(ctx, network, targetAddress)
+	if err != nil {
+		return nil
+	}
+	res := make([]string, 0, len(ips))
+	for _, ip := range ips {
+		if ip != nil {
+			res = append(res, ip.String())
 		}
 	}
 	return res

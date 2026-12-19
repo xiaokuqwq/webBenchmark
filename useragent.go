@@ -1,36 +1,21 @@
 package main
 
-import "github.com/EDDYCJY/fake-useragent"
-
-const defaultUserAgent = "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 " +
-	"(KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
-
-// userAgentPool 在启动时把随机 UA 固化成一小撮字符串。
-//
-// fake-useragent 内部持有一个没有加锁的 *rand.Rand，几十个压测 goroutine
-// 同时调用 browser.Android() 就是一次实打实的数据竞争（-race 可稳定复现，
-// Go 1.24 起 rand 源也不再容忍这种用法）。热路径上每个请求都去随机取一次
-// 既没必要也不安全，启动时取够样本，之后只做一次下标选择。
-var userAgentPool = buildUserAgentPool(64)
-
-func buildUserAgentPool(n int) []string {
-	seen := make(map[string]struct{}, n)
-	out := make([]string, 0, n)
-	for i := 0; i < n; i++ {
-		ua := browser.Android()
-		if ua == "" {
-			continue
-		}
-		if _, ok := seen[ua]; ok {
-			continue
-		}
-		seen[ua] = struct{}{}
-		out = append(out, ua)
-	}
-	if len(out) == 0 {
-		out = append(out, defaultUserAgent)
-	}
-	return out
+// Curated modern browser User-Agent pool. Replaces the unmaintained
+// EDDYCJY/fake-useragent (last updated 2019, pulled in goquery/cascadia and
+// had an unsynchronized global *rand.Rand).
+var userAgentPool = []string{
+	"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+	"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+	"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+	"Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0",
+	"Mozilla/5.0 (Macintosh; Intel Mac OS X 14.7; rv:133.0) Gecko/20100101 Firefox/133.0",
+	"Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7_1) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15",
+	"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0",
+	"Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
+	"Mozilla/5.0 (Linux; Android 14; SM-S928B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
+	"Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1",
+	"Mozilla/5.0 (iPad; CPU OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1",
+	"Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36",
 }
 
 func randomUserAgent() string {

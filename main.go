@@ -18,7 +18,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/apoorvam/goterminal"
 )
 
 const version = "0.14"
@@ -37,9 +36,14 @@ type benchOptions struct {
 	gate        *limiter
 	proxySpoof  bool
 	proto       protoMode
-	recvBuf     int
-	raw         bool
-	rawBudget   int64
+	recvBuf         int
+	raw             bool
+	rawBudget       int64
+	randomQuery     bool
+	iface           string
+	srcCIDR         *net.IPNet
+	rateLimiter     *byteRateLimiter
+	sharedTransport roundTripperCloser
 
 	rampStep       float64
 	rampMinGain    float64
@@ -70,6 +74,10 @@ var (
 	dnsServer       = flag.String("dns", "8.8.8.8", "dns server used for the target ip display")
 	rcvBuf          = flag.Int("rcvbuf", 0, "cap the kernel receive buffer per connection in bytes, 0 lets the kernel auto-tune; lower it only when RAM, not bandwidth, is the constraint")
 	rawMode         = flag.Bool("raw", false, "measure raw socket throughput: after the TLS handshake the encrypted stream is discarded without decrypting. No status codes and no per-request accounting; tcp + http1 only")
+	randomQuery     = flag.Bool("rq", false, "append a random query parameter to the target URL on every request")
+	rateLimit       = flag.String("rate", "", "limit total download bandwidth in bytes/sec, e.g. 500K, 10M, 1G; 0 disables")
+	ifaceName       = flag.String("iface", "", "bind outbound connections to a specific network interface, e.g. eth0 or wg0")
+	srcCIDRFlag     = flag.String("src-cidr", "", "source IPv6 or IPv4 CIDR subnet to pick a random local IP per connection, e.g. 2001:db8::/64")
 
 	// 自动模式的收敛参数。分辨率优先于速度：宁可多测几个窗口，也不要停在错的一档。
 	rampStep       = flag.Float64("ramp-step", autoStep, "auto mode: multiplicative concurrency step while climbing, e.g. 1.5 grows 4->6->9->14")
@@ -77,7 +85,7 @@ var (
 	rampRefineGain = flag.Float64("ramp-refine-gain", autoRefineGain, "auto mode: smaller gain that still counts as an improvement during the refine pass")
 	rampWindow     = flag.Int("ramp-window", int(autoWindow/time.Second), "auto mode: length of one measurement window in seconds")
 	rampDuelFlag   = flag.Bool("ramp-duel", true, "auto mode: before settling, measure the chosen level and one step above with the same number of windows and keep the faster one")
-	TerminalWriter = goterminal.New(os.Stdout)
+	TerminalWriter = newTerminalWriter(os.Stdout)
 	customIP       ipArray
 	headers        headersList
 	targetURL      atomic.Value // string
@@ -133,50 +141,82 @@ func (f ipFamily) String() string {
 	}
 }
 
-// newDialer 把连接重定向到 -i 给出的地址，端口沿用目标 URL 自己的端口，
-// 或者按 -4 / -6 只使用指定地址族。
+// newDialer redirects connections to -i addresses (bare IP or CNAME/hostname, #11),
+// keeping the target URL port, and enforces -4/-6 and -rcvbuf.
 func newDialer(ips ipArray, family ipFamily, rcvBuf int) func(ctx context.Context, network, addr string) (net.Conn, error) {
-	dialer := &net.Dialer{
-		Timeout:   30 * time.Second,
-		KeepAlive: 30 * time.Second,
-	}
-	// -rcvbuf 显式给内核接收缓冲设上限，是"内存比带宽更紧"时的取舍：
-	// 一旦设置，内核就不再按 BDP 自动调优，高 RTT 链路的单流速率会被压住。
-	if rcvBuf > 0 {
-		dialer.Control = func(_, _ string, c syscall.RawConn) error {
-			var setErr error
-			if err := c.Control(func(fd uintptr) { setErr = setRecvBuf(fd, rcvBuf) }); err != nil {
-				return err
-			}
-			return setErr
+	return newDialerWithOpts(&benchOptions{
+		customIP: ips,
+		family:   family,
+		recvBuf:  rcvBuf,
+	})
+}
+
+// newDialerWithOpts builds a DialContext supporting -i (IP or CNAME), -4/-6, -rcvbuf, -iface (#18/#20), and -src-cidr (#17).
+func newDialerWithOpts(opts *benchOptions) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	var ifaceIP net.IP
+	if opts.iface != "" {
+		if ip, err := resolveInterfaceIP(opts.iface, opts.family); err == nil {
+			ifaceIP = ip
 		}
 	}
+	ctrl := makeSocketControl(opts.recvBuf, opts.iface, opts.srcCIDR)
+
+	baseDialer := &net.Dialer{
+		Timeout:   30 * time.Second,
+		KeepAlive: 30 * time.Second,
+		Control:   ctrl,
+	}
+	if ifaceIP != nil && opts.srcCIDR == nil {
+		baseDialer.LocalAddr = &net.TCPAddr{IP: ifaceIP}
+	}
+
+	pickDialer := func() *net.Dialer {
+		if opts.srcCIDR == nil {
+			return baseDialer
+		}
+		d := *baseDialer
+		if ip := randomIPFromNet(opts.srcCIDR); ip != nil {
+			d.LocalAddr = &net.TCPAddr{IP: ip}
+		}
+		return &d
+	}
+
+	ips := opts.customIP
+	family := opts.family
+
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		dialer := pickDialer()
 		host, port, err := net.SplitHostPort(addr)
 		if err != nil {
-			// 拿不到端口时按原样连接，不要瞎猜 80/443。
 			return dialer.DialContext(ctx, network, addr)
 		}
 		if len(ips) > 0 {
-			ip := ips[randIntn(len(ips))]
-			return dialer.DialContext(ctx, network, net.JoinHostPort(ip, port))
+			entry := ips[randIntn(len(ips))]
+			if net.ParseIP(entry) != nil {
+				return dialer.DialContext(ctx, network, net.JoinHostPort(entry, port))
+			}
+			// -i given a CNAME/hostname (#11): resolve and apply address family filter.
+			host = entry
 		}
 		if family == familyAny {
+			if len(ips) > 0 {
+				return dialer.DialContext(ctx, network, net.JoinHostPort(host, port))
+			}
 			return dialer.DialContext(ctx, network, addr)
 		}
 		return dialFamily(ctx, dialer, network, host, port, family)
 	}
 }
 
-// resolveCache 缓存目标地址解析结果。
-// dialFamily 以前每建一条连接就查一次解析器；自动模式爬坡时会连续建很多连接，
-// 这些重复查询纯属白花时间，在高 RTT 环境下还会叠加到建连延迟上。
 type resolveCacheEntry struct {
 	addrs   []net.IPAddr
 	expires time.Time
 }
 
-const resolveTTL = 60 * time.Second
+const (
+	resolveTTL        = 60 * time.Second
+	maxResolveEntries = 1024
+)
 
 var (
 	resolveMu    sync.Mutex
@@ -188,8 +228,9 @@ func cachedLookup(ctx context.Context, host string) ([]net.IPAddr, error) {
 		return []net.IPAddr{{IP: ip}}, nil
 	}
 
+	now := time.Now()
 	resolveMu.Lock()
-	if e, ok := resolveTable[host]; ok && time.Now().Before(e.expires) {
+	if e, ok := resolveTable[host]; ok && now.Before(e.expires) {
 		addrs := e.addrs
 		resolveMu.Unlock()
 		return addrs, nil
@@ -202,7 +243,17 @@ func cachedLookup(ctx context.Context, host string) ([]net.IPAddr, error) {
 	}
 
 	resolveMu.Lock()
-	resolveTable[host] = resolveCacheEntry{addrs: addrs, expires: time.Now().Add(resolveTTL)}
+	if len(resolveTable) >= maxResolveEntries {
+		for k, v := range resolveTable {
+			if !now.Before(v.expires) {
+				delete(resolveTable, k)
+			}
+		}
+		if len(resolveTable) >= maxResolveEntries {
+			clear(resolveTable)
+		}
+	}
+	resolveTable[host] = resolveCacheEntry{addrs: addrs, expires: now.Add(resolveTTL)}
 	resolveMu.Unlock()
 	return addrs, nil
 }
@@ -259,18 +310,25 @@ func newTransport(opts *benchOptions) roundTripperCloser {
 		DisableKeepAlives:   opts.noReuse,
 		MaxIdleConns:        256,
 		MaxIdleConnsPerHost: 256,
-		IdleConnTimeout:     90 * time.Second,
+		IdleConnTimeout:     30 * time.Second,
 	}
-	if len(opts.customIP) > 0 || opts.family != familyAny || opts.recvBuf > 0 {
-		tr.DialContext = newDialer(opts.customIP, opts.family, opts.recvBuf)
+	if len(opts.customIP) > 0 || opts.family != familyAny || opts.recvBuf > 0 || opts.iface != "" || opts.srcCIDR != nil {
+		tr.DialContext = newDialerWithOpts(opts)
 	}
 	return tr
 }
 
 // runBenchmark 持续发请求直到 ctx 被取消。
 func runBenchmark(ctx context.Context, opts *benchOptions, target func() string) {
-	transport := newTransport(opts)
-	defer transport.CloseIdleConnections()
+	if opts.proto == protoHTTP1 {
+		runFastHTTP1Worker(ctx, opts, target)
+		return
+	}
+	transport := opts.sharedTransport
+	if transport == nil {
+		transport = newTransport(opts)
+		defer transport.CloseIdleConnections()
+	}
 
 	// 这里刻意不设 client.Timeout：那是"整个请求"的总时限，
 	// 一个大文件在慢链路上必然超过它，于是每个请求都被判失败——目标没问题，
@@ -310,20 +368,25 @@ func runBenchmark(ctx context.Context, opts *benchOptions, target func() string)
 func sendOnce(ctx context.Context, client *http.Client, opts *benchOptions, target string) bool {
 	method := http.MethodGet
 	var body io.Reader
+	var postSample string
 	switch {
 	case opts.randomPost:
 		method = http.MethodPost
 		body = strings.NewReader(RandStringBytesMaskImpr(opts.randomSize))
 	case len(opts.postContent) > 0:
 		method = http.MethodPost
+		postSample = opts.postContent
 		body = strings.NewReader(opts.postContent)
 	}
 
-	// 请求级 ctx 带空闲看门：只有连续 opts.timeout 没有任何字节才取消，
-	// 持续传输的请求再慢也不会被误杀（细节见 Timeout.go）。
+	reqTarget := target
+	if opts.randomQuery {
+		reqTarget = withRandomQuery(target)
+	}
+
 	reqCtx, guard := newIdleGuard(ctx, opts.timeout)
 
-	request, err := http.NewRequestWithContext(reqCtx, method, target, body)
+	request, err := http.NewRequestWithContext(reqCtx, method, reqTarget, body)
 	if err != nil {
 		guard.stop()
 		stats.recordFailure(err, reqCtx)
@@ -352,6 +415,11 @@ func sendOnce(ctx context.Context, client *http.Client, opts *benchOptions, targ
 		}
 	}
 
+	if method == http.MethodPost {
+		if ct := defaultPostContentType(postSample, opts.headers); ct != "" {
+			request.Header.Set("Content-Type", ct)
+		}
+	}
 	applyCustomHeaders(request, opts.headers)
 
 	resp, err := client.Do(request)
@@ -380,7 +448,9 @@ func sendOnce(ctx context.Context, client *http.Client, opts *benchOptions, targ
 	// 只有在响应体读完、请求真正结束时才算成功。
 	// 旧写法在拿到响应头时就记成功，读响应体时的超时被直接丢掉，
 	// 于是"截断的请求"被当成成功，Loaded 明显低于实际链路能力。
-	_, copyErr := io.Copy(io.Discard, &countingReader{r: resp.Body, touch: guard.touch})
+	bufPtr := drainBufPool.Get().(*[]byte)
+	_, copyErr := io.CopyBuffer(io.Discard, &countingReader{r: resp.Body, touch: guard.touch, ctx: reqCtx, limiter: opts.rateLimiter}, *bufPtr)
+	drainBufPool.Put(bufPtr)
 	resp.Body.Close()
 	guard.stop()
 	if copyErr != nil {
@@ -409,8 +479,10 @@ func sendOnce(ctx context.Context, client *http.Client, opts *benchOptions, targ
 // 看起来像"没流量"，实际链路早就跑满了。
 // 每次读到数据顺便重置空闲超时：有字节进来就说明链路是活的。
 type countingReader struct {
-	r     io.Reader
-	touch func()
+	r       io.Reader
+	touch   func()
+	ctx     context.Context
+	limiter *byteRateLimiter
 }
 
 func (c *countingReader) Read(p []byte) (int, error) {
@@ -419,6 +491,11 @@ func (c *countingReader) Read(p []byte) (int, error) {
 		stats.bytes.Add(uint64(n))
 		if c.touch != nil {
 			c.touch()
+		}
+		if c.limiter != nil {
+			if werr := c.limiter.Wait(c.ctx, n); werr != nil {
+				return n, werr
+			}
 		}
 	}
 	return n, err
@@ -610,9 +687,24 @@ func validateFlags() error {
 		if ip == "" {
 			return errors.New("-i requires a non-empty address")
 		}
-		// IPv6 本身带冒号，只有"既不是合法 IP 又带冒号"才是误把端口写进来了。
+		// IPv6 literals contain colons; any non-IP string with a colon looks like host:port.
 		if strings.Contains(ip, ":") && net.ParseIP(ip) == nil {
-			return fmt.Errorf("-i %q looks like it contains a port, pass the bare ip and keep the port in -s", ip)
+			return fmt.Errorf("-i %q looks like it contains a port, pass the bare ip or hostname and keep the port in -s", ip)
+		}
+	}
+	if *rateLimit != "" {
+		if _, err := parseRateLimit(*rateLimit); err != nil {
+			return err
+		}
+	}
+	if *ifaceName != "" {
+		if _, err := resolveInterfaceIP(*ifaceName, selectedFamily()); err != nil {
+			return err
+		}
+	}
+	if *srcCIDRFlag != "" {
+		if _, _, err := net.ParseCIDR(*srcCIDRFlag); err != nil {
+			return fmt.Errorf("-src-cidr %q: %w", *srcCIDRFlag, err)
 		}
 	}
 	return nil
@@ -737,6 +829,15 @@ func main() {
 		go preloadCountryCIDR(*xforwardCountry)
 	}
 
+	var rateBytes int64
+	if *rateLimit != "" {
+		rateBytes, _ = parseRateLimit(*rateLimit)
+	}
+	var srcNet *net.IPNet
+	if *srcCIDRFlag != "" {
+		_, srcNet, _ = net.ParseCIDR(*srcCIDRFlag)
+	}
+
 	opts := &benchOptions{
 		postContent:    *postContent,
 		randomPost:     *randomPost,
@@ -752,11 +853,19 @@ func main() {
 		proto:          mode,
 		recvBuf:        *rcvBuf,
 		raw:            *rawMode,
+		randomQuery:    *randomQuery,
+		iface:          *ifaceName,
+		srcCIDR:        srcNet,
+		rateLimiter:    newByteRateLimiter(rateBytes),
 		rampStep:       *rampStep,
 		rampMinGain:    *rampGain,
 		rampRefineGain: *rampRefineGain,
 		rampWindow:     time.Duration(*rampWindow) * time.Second,
 		rampNoDuel:     !*rampDuelFlag,
+	}
+	if opts.proto != protoHTTP1 && !opts.raw {
+		opts.sharedTransport = newTransport(opts)
+		defer opts.sharedTransport.CloseIdleConnections()
 	}
 
 	var wg sync.WaitGroup

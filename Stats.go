@@ -12,11 +12,11 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/shirou/gopsutil/cpu"
-	"github.com/shirou/gopsutil/load"
-	"github.com/shirou/gopsutil/mem"
-	netstat "github.com/shirou/gopsutil/net"
-	"github.com/shirou/gopsutil/process"
+	"github.com/shirou/gopsutil/v4/cpu"
+	"github.com/shirou/gopsutil/v4/load"
+	"github.com/shirou/gopsutil/v4/mem"
+	netstat "github.com/shirou/gopsutil/v4/net"
+	"github.com/shirou/gopsutil/v4/process"
 )
 
 // procStat 让人一眼分清"整机忙"和"本进程忙"。
@@ -103,11 +103,17 @@ func (s procStat) sample() (float64, float64) {
 // 两者以前混在一个数字里，用户看到 Failed 在涨根本分不清是目标挂了还是 -t 设小了。
 type requestStats struct {
 	requests atomic.Uint64
+	_        [56]byte
 	failed   atomic.Uint64
+	_        [56]byte
 	rawSent  atomic.Uint64
+	_        [56]byte
 	bytes    atomic.Uint64
+	_        [56]byte
 	timedOut atomic.Uint64
+	_        [56]byte
 	rejected atomic.Uint64
+	_        [56]byte
 }
 
 var stats requestStats
@@ -344,7 +350,11 @@ func showStat(ctx context.Context) {
 		}
 		row("CPU", cpuText)
 		if memStat != nil {
-			memText := fmt.Sprintf("%.1fMB rss / %.1f%% sys", procRSS, memStat.UsedPercent)
+			usedPct := memStat.UsedPercent
+			if math.IsNaN(usedPct) || math.IsInf(usedPct, 0) {
+				usedPct = 0
+			}
+			memText := fmt.Sprintf("%.1fMB rss / %.1f%% sys", procRSS, usedPct)
 			// swap 用了一半以上的机器，吞吐会被换页拖垮；这行不显示就永远看不出来。
 			if swapStat, err := mem.SwapMemory(); err == nil && swapStat != nil && swapStat.Total > 0 && swapStat.Used > 0 {
 				memText += fmt.Sprintf("   swap %s used", readableBytes(float64(swapStat.Used)))

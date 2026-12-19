@@ -104,9 +104,15 @@ func keysOf(m map[string]bool) []string {
 
 func withCIDRList(t *testing.T, list []string) {
 	t.Helper()
+	parsed := make([]parsedIPv4CIDR, 0, len(list))
+	for _, s := range list {
+		if c, ok := parseIPv4CIDRFast(s); ok {
+			parsed = append(parsed, c)
+		}
+	}
 	cidrMu.Lock()
 	old := cidrList
-	cidrList = list
+	cidrList = parsed
 	cidrMu.Unlock()
 	t.Cleanup(func() {
 		cidrMu.Lock()

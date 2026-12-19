@@ -137,7 +137,7 @@ func probeContentLength(opts *benchOptions, rawURL, referer string) int64 {
 // 不解密是这里的全部意义：省掉 AES-GCM 与明文拷贝，也省掉 HTTP 解析。
 // 代价是看不到状态码和响应边界，所以补请求靠"预算 + 空闲"两条规则。
 func rawPull(ctx context.Context, opts *benchOptions, req *rawRequest) error {
-	dial := newDialer(opts.customIP, opts.family, opts.recvBuf)
+	dial := newDialerWithOpts(opts)
 	conn, err := dial(ctx, "tcp", req.addr)
 	if err != nil {
 		return err

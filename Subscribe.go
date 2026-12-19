@@ -10,10 +10,12 @@ import (
 	"time"
 )
 
-// Subscribe 拉取订阅地址返回的目标 URL。加了超时和响应体上限，
-// 订阅方挂住时不会把整个进程一起拖死。
+// Subscribe fetches the target URL from a subscription endpoint with bounded
+// timeout, bounded body size, and clean connection teardown.
 func Subscribe(subURL string) string {
-	client := &http.Client{Timeout: 10 * time.Second}
+	tr := &http.Transport{DisableKeepAlives: true}
+	defer tr.CloseIdleConnections()
+	client := &http.Client{Timeout: 10 * time.Second, Transport: tr}
 	resp, err := client.Get(subURL)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "subscribe %s: %v\n", subURL, err)
@@ -28,7 +30,6 @@ func Subscribe(subURL string) string {
 	return strings.TrimSpace(string(body))
 }
 
-// subscribeLoop 每 30 秒刷新一次订阅得到的目标地址。
 func subscribeLoop(ctx context.Context, subURL string) {
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
