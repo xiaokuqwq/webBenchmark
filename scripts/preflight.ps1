@@ -34,10 +34,10 @@ function Step {
 }
 
 # 版本号是发版的唯一事实来源，tag 必须与它一致。
-$versionLine = Select-String -Path main.go -Pattern '^const version = "(.*)"$' |
+$versionLine = Select-String -Path flags.go -Pattern '^const version = "(.*)"$' |
     Select-Object -First 1
 if (-not $versionLine) {
-    throw 'main.go 里找不到 const version'
+    throw 'flags.go 里找不到 const version'
 }
 $version = $versionLine.Matches[0].Groups[1].Value
 Write-Host "版本: $version" -ForegroundColor Yellow

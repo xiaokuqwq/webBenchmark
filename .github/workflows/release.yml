@@ -40,7 +40,7 @@ jobs:
           git rev-parse "refs/tags/$TAG" >/dev/null 2>&1 || {
             echo "::error::tag $TAG does not exist"; exit 1; }
 
-          version=$(sed -n 's/^const version = "\(.*\)"$/\1/p' main.go)
+          version=$(sed -n 's/^const version = "\(.*\)"$/\1/p' flags.go)
           if [ "$version" != "$TAG" ]; then
             echo "::error::main.go declares version '$version' but the tag is '$TAG'"; exit 1
           fi
